@@ -1,0 +1,26 @@
+#!name=YouTube Adblock (own)
+#!desc=Own response-rewriting script. Ads in feeds, player, Shorts; background and PiP flags. Disable other YouTube modules.
+#!version=0.1.0
+#!author=AT0KI
+# Argument options: aggressive=true|false  diagnostic=true|false  background=true|false
+#                   blockUpload / blockImmersive / blockShorts = true|false
+# FIRST TEST: keep the defaults. To hunt feed ads that slip through, set
+#   argument=aggressive=true&diagnostic=true   (diagnostic shows a notification per response).
+# After uploading, replace "main" in script-path with the full commit hash to pin the script.
+
+[Rule]
+AND,((DOMAIN-SUFFIX,googlevideo.com), (PROTOCOL,UDP)),REJECT
+AND,((DOMAIN,youtubei.googleapis.com), (PROTOCOL,UDP)),REJECT
+
+[URL Rewrite]
+(^https?:\/\/[\w-]+\.googlevideo\.com\/(?!dclk_video_ads|initplayback(?:[/?]|$)).+?)&ctier=L(&.+?),ctier,(.+) $1$2$3 302
+^https?:\/\/[\w-]+\.googlevideo\.com\/(?!(dclk_video_ads|videoplayback\?)).+&oad _ reject-200
+^https?:\/\/(www|s)\.youtube\.com\/api\/stats\/ads _ reject-200
+^https?:\/\/(www|s)\.youtube\.com\/(pagead|ptracking) _ reject-200
+^https?:\/\/s\.youtube\.com\/api\/stats\/qoe\?adcontext _ reject-200
+
+[Script]
+youtube.own.response = type=http-response,pattern=^https:\/\/youtubei\.googleapis\.com\/youtubei\/v1\/(browse|next|player|search|reel\/reel_watch_sequence|guide|get_watch)(?:[/?#]|$),requires-body=1,max-size=-1,binary-body-mode=1,engine=jsc,timeout=60,argument=aggressive=false&diagnostic=false,script-path=https://raw.githubusercontent.com/AT0KI/yt-adblock-own/main/youtube.own.js
+
+[MITM]
+hostname = %APPEND% -redirector*.googlevideo.com,*.googlevideo.com,www.youtube.com,s.youtube.com,youtubei.googleapis.com
