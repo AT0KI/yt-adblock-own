@@ -1,5 +1,5 @@
 /*
- * YouTube ad cleaner for Shadowrocket  -  v0.1.3
+ * YouTube ad cleaner for Shadowrocket  -  v0.1.4
  *
  * What it does: rewrites the protobuf responses of youtubei.googleapis.com on
  * the device. It drops ad entries from feeds, empties the ad fields of player
@@ -29,7 +29,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.1.3';
+  const VERSION = '0.1.4';
 
   // ---------------------------------------------------------------- settings
   function utf8(str) {
@@ -314,11 +314,12 @@
 
   const WEAK_BUDGET = 8; // most weak removals per response, a brake against false hits
 
-  function cleanItems(kids, ctx, cfg) {
+  function cleanItems(kids, ctx, cfg, no) {
+    const itemNo = no || 1;               // entries of a feed list are repeated field 1, or 2 in the mini feed
     let changed = false;
     for (let i = kids.length - 1; i >= 0; i--) {
       const f = kids[i];
-      if (f.no !== 1 || f.wt !== 2) continue;
+      if (f.no !== itemNo || f.wt !== 2) continue;
       ctx.stats.items++;
       const c = classify(f.data, cfg);
       let kill = c.kind === 'strong';
@@ -363,6 +364,15 @@
         editChild(tab, T.tabRenderer, tr =>
           editChild(tr, 4, content => cleanContent(content, ctx, cfg))))) || changed;
     return changed;
+  }
+
+  // The list shown under the mini player / on the watch screen. Seen on a real device:
+  // next > 14 > 78882851 > 3 > 29209665 > repeated field 2, each entry an element item like in the feed.
+  function cleanMiniFeed(fl, ctx, cfg) {
+    return editChild(fl, 14, a =>
+      editChild(a, 78882851, b =>
+        editChild(b, 3, c =>
+          editChild(c, 29209665, d => cleanItems(d, ctx, cfg, 2)))));
   }
 
   // ------------------------------------------------------- player responses
@@ -443,6 +453,7 @@
     next(fl, ctx, cfg) {
       let c = editChild(fl, 7, k => editChild(k, T.nextResult, n => editChild(n, 1, content => cleanContent(content, ctx, cfg))));
       c = editChild(fl, 8, k => cleanContent(k, ctx, cfg)) || c;
+      c = cleanMiniFeed(fl, ctx, cfg) || c;
       return c;
     },
     search(fl, ctx, cfg) {
