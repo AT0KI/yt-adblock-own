@@ -1,5 +1,5 @@
 /*
- * YouTube ad cleaner for Shadowrocket  -  v0.1.1
+ * YouTube ad cleaner for Shadowrocket  -  v0.1.2
  *
  * What it does: rewrites the protobuf responses of youtubei.googleapis.com on
  * the device. It drops ad entries from feeds, empties the ad fields of player
@@ -16,18 +16,30 @@
  * Arguments (module "argument=" string, e.g. "aggressive=false&diagnostic=true"):
  *   blockUpload, blockImmersive, blockShorts : hide menu entries
  *   background                               : enable background / PiP flags
- *   aggressive                               : EXPERIMENTAL, off by default. Also drop
- *                                              feed items that carry ad-network URLs
- *                                              anywhere inside (max 8 per response)
+ *   aggressive                               : EXPERIMENTAL, off by default. Also drop feed
+ *                                              items that mention "pagead" anywhere inside
+ *                                              (max 8 per response)
  *   diagnostic                               : notify with details, only when a response contains
- *                                              suspicious feed items (ad-network URLs); no content is sent anywhere
+ *                                              suspicious feed items; nothing leaves the device
+ *   probe=text1|text2                        : diagnostic helper. Report feed items that contain this
+ *                                              text (UTF-8) and where, e.g. probe=Rozetka|Реклама
  */
 (function () {
   'use strict';
 
-  const VERSION = '0.1.1';
+  const VERSION = '0.1.2';
 
   // ---------------------------------------------------------------- settings
+  function utf8(str) {
+    try {
+      const e = encodeURIComponent(str), out = [];
+      for (let i = 0; i < e.length; i++) {
+        if (e[i] === '%') { out.push(parseInt(e.substr(i + 1, 2), 16)); i += 2; } else out.push(e.charCodeAt(i));
+      }
+      return Uint8Array.from(out);
+    } catch (err) { return new Uint8Array(0); }
+  }
+
   function parseArgs(raw) {
     const cfg = {
       blockUpload: true, blockImmersive: true, blockShorts: false,
@@ -38,13 +50,20 @@
         cfg[k] = v === true || v === 'true';
       }
     };
+    cfg.probe = [];
+    const setProbe = v => {
+      cfg.probe = String(v).split('|').map(x => x.trim()).filter(Boolean).slice(0, 3)
+        .map(x => ({ text: x.slice(0, 40), bytes: utf8(x.slice(0, 40)) }));
+    };
     if (typeof raw === 'string') {
       for (const part of raw.split('&')) {
         const i = part.indexOf('=');
-        if (i > 0) put(part.slice(0, i).trim(), part.slice(i + 1).trim());
+        if (i <= 0) continue;
+        const k = part.slice(0, i).trim(), v = part.slice(i + 1).trim();
+        if (k === 'probe') setProbe(v); else put(k, v);
       }
     } else if (raw && typeof raw === 'object') {
-      for (const k of Object.keys(raw)) put(k, raw[k]);
+      for (const k of Object.keys(raw)) { if (k === 'probe') setProbe(raw[k]); else put(k, raw[k]); }
     }
     // layout names that are always ads (checked on feed items)
     cfg.emlBlock = new Set(['inline_injection_entrypoint_layout.eml']);
@@ -208,7 +227,9 @@
   // pointers) appear in normal items, so they must not count as proof.
   const MIN_AD_PAYLOAD = 1000;
   const bigPagead = bytes => bytes.length >= MIN_AD_PAYLOAD && has(bytes, PAGEAD);
-  const AD_MARKERS = ['pagead', 'googleadservices', 'doubleclick'].map(enc);
+  // Only "pagead" counts for classification. "doubleclick" and "googleadservices" are present in
+  // ordinary feed items too (seen on a real device), so they are reported but never acted on.
+  const AD_MARKERS = ['pagead'].map(enc);
 
   function has(bytes, needle) {
     const n = needle.length, last = bytes.length - n, first = needle[0];
@@ -436,7 +457,7 @@
   }
 
   // ---- diagnostics (only used when diagnostic=true) --------------------------
-  const MARKER_NAMES = [['pagead', PAGEAD], ['googleadservices', AD_MARKERS[1]], ['doubleclick', AD_MARKERS[2]]];
+  const MARKER_NAMES = [['pagead', PAGEAD], ['googleadservices', enc('googleadservices')], ['doubleclick', enc('doubleclick')]];
 
   // A short, printable slice around the match. Everything after "?" is cut off,
   // so query parameters (ids, tokens) never reach the notification.
@@ -455,52 +476,81 @@
     return q >= 0 ? out.slice(0, q + 1) : out;
   }
 
-  // Structure of one feed item: every nested field path, and where ad URLs sit.
-  function describe(data) {
-    const paths = new Set(), hits = [];
+  // Structure of one feed item: every nested field path, where ad-network URLs sit and
+  // where the probe texts sit.
+  function describe(data, probes) {
+    const paths = new Set(), hits = [], probeHits = [];
     let nodes = 0;
     function walk(fields, prefix, depth) {
       for (const f of fields) {
-        if (++nodes > 900) return;
+        if (++nodes > 6000) return;
         const p = prefix + f.no;
         paths.add(p + (f.wt === 2 ? 'L' : 'V'));
         if (f.wt !== 2) continue;
         let kids = null;
-        if (depth < 9 && f.data.length > 1) { try { kids = parse(f.data); } catch (e) { kids = null; } }
-        const before = hits.length;
+        if (depth < 11 && f.data.length > 1) { try { kids = parse(f.data); } catch (e) { kids = null; } }
+        const beforeH = hits.length, beforeP = probeHits.length;
         if (kids && kids.length) walk(kids, p + '>', depth + 1);
-        if (hits.length === before) {
+        if (hits.length === beforeH) {
           const found = MARKER_NAMES.filter(([, bytes]) => has(f.data, bytes));
           if (found.length) {
             hits.push({ path: p, len: f.data.length, names: found.map(x => x[0]).join('+'), ctx: context(f.data, found[0][1], found[0][0]) });
           }
         }
+        if (probeHits.length === beforeP) {
+          for (const pr of probes) {
+            if (pr.bytes.length && has(f.data, pr.bytes)) probeHits.push({ path: p, len: f.data.length, text: pr.text });
+          }
+        }
       }
     }
-    try { walk(parse(data), '', 0); } catch (e) { /* ignore */ }
-    return { paths, hits, top: (() => { try { return parse(data).map(f => f.no + ':' + (f.wt === 2 ? f.data.length : 'v')).join(','); } catch (e) { return '?'; } })() };
+    let top = '?';
+    try {
+      const fl = parse(data);
+      top = fl.map(f => f.no + ':' + (f.wt === 2 ? f.data.length : 'v')).join(',');
+      walk(fl, '', 0);
+    } catch (e) { /* ignore */ }
+    return { paths, hits, probeHits, top };
   }
 
-  function report(name, ctx, changed) {
+  function report(name, ctx, changed, cfg) {
     try {
       const s = ctx.stats;
-      if (!s.items || !(s.removed + s.weakSkipped + s.sections)) return;   // nothing suspicious: stay quiet
-      const infos = (ctx.dump || []).slice(0, 40).map(d => Object.assign({ d }, describe(d.data)));
+      if (!s.items) return;
+      const probes = cfg.probe;
+      const infos = (ctx.dump || []).slice(0, 16).map(d => Object.assign({ d }, describe(d.data, probes)));
+      const suspicious = s.removed + s.weakSkipped + s.sections;
+      const probed = infos.filter(x => x.probeHits.length);
+      if (probes.length ? !probed.length : !suspicious) return;        // nothing to tell: stay quiet
+
+      const group = probes.length ? probed : infos.filter(x => x.d.kind !== 'none');
+      const rest = infos.filter(x => group.indexOf(x) < 0);
       const baseline = new Set();
-      for (const x of infos) if (x.d.kind === 'none') for (const p of x.paths) baseline.add(p);
+      for (const x of rest) for (const p of x.paths) baseline.add(p);
+      const count = new Map();
+      for (const x of infos) for (const p of x.paths) count.set(p, (count.get(p) || 0) + 1);
+      const distinct = x => [...x.paths]
+        .filter(p => (rest.length ? !baseline.has(p) : count.get(p) < infos.length))
+        .sort((a, b) => a.length - b.length);
+
       const lines = ['v' + VERSION + ' ' + name + ': items ' + s.items + ', removed ' + s.removed +
         ' (broad ' + s.weakRemoved + ', sections ' + s.sections + '), broad skipped ' + s.weakSkipped +
-        ', normal ' + infos.filter(x => x.d.kind === 'none').length];
+        '; compared ' + infos.length + ' (' + group.length + ' flagged, ' + rest.length + ' others)' +
+        (probes.length ? '; probe ' + probes.map(x => x.text).join('|') : '')];
       let shown = 0;
-      for (const x of infos) {
-        if (x.d.kind === 'none' || shown >= 4) continue;
+      for (const x of group) {
+        if (shown >= 5) break;
         shown++;
-        const only = [...x.paths].filter(p => !baseline.has(p)).slice(0, 14).join(' ');
-        const hits = x.hits.slice(0, 3).map(h => h.names + '@' + h.path + ' L' + h.len + " '" + h.ctx + "'").join(' | ');
+        const only = distinct(x);
+        const pr = x.probeHits.slice(0, 4).map(h => h.text + '@' + h.path + ' L' + h.len).join(' | ');
+        const hits = x.hits.slice(0, 2).map(h => h.names + '@' + h.path + ' L' + h.len + " '" + h.ctx + "'").join(' | ');
         lines.push('#' + shown + ' ' + x.d.kind + (x.d.killed ? ' REMOVED' : ' kept') + ' L' + x.d.data.length +
-          ' eml=' + (x.d.eml || '-') + '\n top: ' + x.top + '\n hits: ' + (hits || '-') + '\n only-here: ' + (only || '-'));
+          ' eml=' + (x.d.eml || '-') + '\n top: ' + x.top +
+          (probes.length ? '\n probe: ' + (pr || '-') : '') +
+          '\n hits: ' + (hits || '-') +
+          '\n only-here(' + only.length + '): ' + (only.slice(0, 32).join(' ') || '-'));
       }
-      const body = lines.join('\n').slice(0, 2400);
+      const body = lines.join('\n').slice(0, 3800);
       if (typeof $notification !== 'undefined') $notification.post('YT adblock ' + VERSION, name + (changed ? ' (modified)' : ''), body);
     } catch (e) { /* diagnostics must never break playback */ }
   }
@@ -523,7 +573,7 @@
     } catch (e) {
       return $done({});
     }
-    if (cfg.diagnostic) report(name, ctx, changed);
+    if (cfg.diagnostic) report(name, ctx, changed, cfg);
     if (!changed) return $done({});
 
     const headers = Object.assign({}, $response.headers);
