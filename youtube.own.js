@@ -1,5 +1,5 @@
 /*
- * YouTube ad cleaner for Shadowrocket  -  v0.1.2
+ * YouTube ad cleaner for Shadowrocket  -  v0.1.3
  *
  * What it does: rewrites the protobuf responses of youtubei.googleapis.com on
  * the device. It drops ad entries from feeds, empties the ad fields of player
@@ -21,13 +21,15 @@
  *                                              (max 8 per response)
  *   diagnostic                               : notify with details, only when a response contains
  *                                              suspicious feed items; nothing leaves the device
- *   probe=text1|text2                        : diagnostic helper. Report feed items that contain this
- *                                              text (UTF-8) and where, e.g. probe=Rozetka|Реклама
+ *   probe=text1|text2                        : diagnostic helper (needs diagnostic=true). Searches the
+ *                                              WHOLE response of every youtubei request for this text
+ *                                              (UTF-8, ASCII case-insensitive) and reports where it sits,
+ *                                              e.g. probe=Реклама|rozetka. Never changes a response.
  */
 (function () {
   'use strict';
 
-  const VERSION = '0.1.2';
+  const VERSION = '0.1.3';
 
   // ---------------------------------------------------------------- settings
   function utf8(str) {
@@ -53,7 +55,7 @@
     cfg.probe = [];
     const setProbe = v => {
       cfg.probe = String(v).split('|').map(x => x.trim()).filter(Boolean).slice(0, 3)
-        .map(x => ({ text: x.slice(0, 40), bytes: utf8(x.slice(0, 40)) }));
+        .map(x => { const b = utf8(x.slice(0, 40)); return { text: x.slice(0, 40), bytes: b, lower: b.map(c => (c >= 65 && c <= 90 ? c + 32 : c)) }; });
     };
     if (typeof raw === 'string') {
       for (const part of raw.split('&')) {
@@ -241,6 +243,22 @@
     return false;
   }
   const hasAnyMarker = bytes => AD_MARKERS.some(m => has(bytes, m));
+
+  // ASCII case-insensitive search; `lower` must already be lower-cased.
+  function indexOfCI(bytes, lower) {
+    const n = lower.length, last = bytes.length - n;
+    if (!n) return -1;
+    outer: for (let i = 0; i <= last; i++) {
+      for (let j = 0; j < n; j++) {
+        let b = bytes[i + j];
+        if (b >= 65 && b <= 90) b += 32;
+        if (b !== lower[j]) continue outer;
+      }
+      return i;
+    }
+    return -1;
+  }
+  const hasProbe = (bytes, probes) => probes.some(pr => pr.lower.length > 0 && indexOfCI(bytes, pr.lower) >= 0);
 
   function ascii(bytes, max) {
     let s = '';
@@ -448,14 +466,6 @@
     guide: cleanGuide,
   };
 
-  // ------------------------------------------------------------------- main
-  function toBytes(x) {
-    if (x instanceof Uint8Array) return x;
-    if (x instanceof ArrayBuffer) return new Uint8Array(x);
-    if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
-    return null;
-  }
-
   // ---- diagnostics (only used when diagnostic=true) --------------------------
   const MARKER_NAMES = [['pagead', PAGEAD], ['googleadservices', enc('googleadservices')], ['doubleclick', enc('doubleclick')]];
 
@@ -499,7 +509,7 @@
         }
         if (probeHits.length === beforeP) {
           for (const pr of probes) {
-            if (pr.bytes.length && has(f.data, pr.bytes)) probeHits.push({ path: p, len: f.data.length, text: pr.text });
+            if (pr.lower.length && indexOfCI(f.data, pr.lower) >= 0) probeHits.push({ path: p, len: f.data.length, text: pr.text });
           }
         }
       }
@@ -513,67 +523,112 @@
     return { paths, hits, probeHits, top };
   }
 
-  function report(name, ctx, changed, cfg) {
-    try {
-      const s = ctx.stats;
-      if (!s.items) return;
-      const probes = cfg.probe;
-      const infos = (ctx.dump || []).slice(0, 16).map(d => Object.assign({ d }, describe(d.data, probes)));
-      const suspicious = s.removed + s.weakSkipped + s.sections;
-      const probed = infos.filter(x => x.probeHits.length);
-      if (probes.length ? !probed.length : !suspicious) return;        // nothing to tell: stay quiet
-
-      const group = probes.length ? probed : infos.filter(x => x.d.kind !== 'none');
-      const rest = infos.filter(x => group.indexOf(x) < 0);
-      const baseline = new Set();
-      for (const x of rest) for (const p of x.paths) baseline.add(p);
-      const count = new Map();
-      for (const x of infos) for (const p of x.paths) count.set(p, (count.get(p) || 0) + 1);
-      const distinct = x => [...x.paths]
-        .filter(p => (rest.length ? !baseline.has(p) : count.get(p) < infos.length))
-        .sort((a, b) => a.length - b.length);
-
-      const lines = ['v' + VERSION + ' ' + name + ': items ' + s.items + ', removed ' + s.removed +
-        ' (broad ' + s.weakRemoved + ', sections ' + s.sections + '), broad skipped ' + s.weakSkipped +
-        '; compared ' + infos.length + ' (' + group.length + ' flagged, ' + rest.length + ' others)' +
-        (probes.length ? '; probe ' + probes.map(x => x.text).join('|') : '')];
-      let shown = 0;
-      for (const x of group) {
-        if (shown >= 5) break;
-        shown++;
-        const only = distinct(x);
-        const pr = x.probeHits.slice(0, 4).map(h => h.text + '@' + h.path + ' L' + h.len).join(' | ');
-        const hits = x.hits.slice(0, 2).map(h => h.names + '@' + h.path + ' L' + h.len + " '" + h.ctx + "'").join(' | ');
-        lines.push('#' + shown + ' ' + x.d.kind + (x.d.killed ? ' REMOVED' : ' kept') + ' L' + x.d.data.length +
-          ' eml=' + (x.d.eml || '-') + '\n top: ' + x.top +
-          (probes.length ? '\n probe: ' + (pr || '-') : '') +
-          '\n hits: ' + (hits || '-') +
-          '\n only-here(' + only.length + '): ' + (only.slice(0, 32).join(' ') || '-'));
+  // Search the whole response for the probe texts. Only subtrees that contain a probe are
+  // opened, so this stays cheap even on big responses.
+  function scanProbe(fields, probes) {
+    const hits = [];
+    let nodes = 0;
+    function walk(list, prefix, depth) {
+      for (const f of list) {
+        if (hits.length >= 14 || ++nodes > 30000) return;
+        if (f.wt !== 2) continue;
+        const matching = probes.filter(pr => pr.lower.length > 0 && indexOfCI(f.data, pr.lower) >= 0);
+        if (!matching.length) continue;
+        const p = prefix + f.no;
+        let kids = null;
+        if (depth < 16 && f.data.length > 1) { try { kids = parse(f.data); } catch (e) { kids = null; } }
+        if (kids && kids.length) {
+          const before = hits.length;
+          walk(kids, p + '>', depth + 1);
+          if (hits.length === before) for (const pr of matching) hits.push({ path: p, len: f.data.length, text: pr.text });
+        } else {
+          for (const pr of matching) hits.push({ path: p, len: f.data.length, text: pr.text });
+        }
       }
+    }
+    walk(fields, '', 0);
+    return hits;
+  }
+
+  function report(name, ctx, changed, cfg, scanHits, size) {
+    try {
+      const s = ctx.stats, probes = cfg.probe;
+      const dump = (ctx.dump || []).slice().reverse();                    // natural feed order
+      const flaggedDump = dump.filter(d => (probes.length ? hasProbe(d.data, probes) : d.kind !== 'none'));
+      const suspicious = s.removed + s.weakSkipped + s.sections;
+      const lines = [];
+
+      if (scanHits && scanHits.length) {
+        lines.push('v' + VERSION + ' ' + name + ' (' + Math.round(size / 1024) + ' KB), probe hits anywhere in the response:');
+        for (const h of scanHits) lines.push(' ' + h.text + ' @' + h.path + ' L' + h.len);
+      }
+
+      if (s.items && (probes.length ? flaggedDump.length : suspicious)) {
+        const baselineDump = dump.filter(d => flaggedDump.indexOf(d) < 0).slice(0, 8);
+        const infos = flaggedDump.slice(0, 6).concat(baselineDump).map(d => Object.assign({ d }, describe(d.data, probes)));
+        const group = infos.slice(0, Math.min(6, flaggedDump.length));
+        const rest = infos.slice(group.length);
+        const baseline = new Set();
+        for (const x of rest) for (const p of x.paths) baseline.add(p);
+        const count = new Map();
+        for (const x of infos) for (const p of x.paths) count.set(p, (count.get(p) || 0) + 1);
+        const distinct = x => [...x.paths]
+          .filter(p => (rest.length ? !baseline.has(p) : count.get(p) < infos.length))
+          .sort((a, b) => a.length - b.length);
+        lines.push('v' + VERSION + ' ' + name + ': items ' + s.items + ', removed ' + s.removed +
+          ' (broad ' + s.weakRemoved + ', sections ' + s.sections + '), broad skipped ' + s.weakSkipped +
+          '; compared ' + infos.length + ' (' + group.length + ' flagged, ' + rest.length + ' others)' +
+          (probes.length ? '; probe ' + probes.map(x => x.text).join('|') : ''));
+        let shown = 0;
+        for (const x of group) {
+          if (shown >= 5) break;
+          shown++;
+          const only = distinct(x);
+          const pr = x.probeHits.slice(0, 4).map(h => h.text + '@' + h.path + ' L' + h.len).join(' | ');
+          const hits = x.hits.slice(0, 2).map(h => h.names + '@' + h.path + ' L' + h.len + " '" + h.ctx + "'").join(' | ');
+          lines.push('#' + shown + ' ' + x.d.kind + (x.d.killed ? ' REMOVED' : ' kept') + ' L' + x.d.data.length +
+            ' eml=' + (x.d.eml || '-') + '\n top: ' + x.top +
+            (probes.length ? '\n probe: ' + (pr || '-') : '') +
+            '\n hits: ' + (hits || '-') +
+            '\n only-here(' + only.length + '): ' + (only.slice(0, 32).join(' ') || '-'));
+        }
+      }
+      if (!lines.length) return;                                          // nothing to tell: stay quiet
       const body = lines.join('\n').slice(0, 3800);
       if (typeof $notification !== 'undefined') $notification.post('YT adblock ' + VERSION, name + (changed ? ' (modified)' : ''), body);
     } catch (e) { /* diagnostics must never break playback */ }
+  }
+
+  // ------------------------------------------------------------------- main
+  function toBytes(x) {
+    if (x instanceof Uint8Array) return x;
+    if (x instanceof ArrayBuffer) return new Uint8Array(x);
+    if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+    return null;
   }
 
   function main() {
     const cfg = parseArgs(typeof $argument !== 'undefined' ? $argument : '');
     const name = String($request.url).split('?')[0].split('/').pop();
     const handler = handlers[name];
-    if (!handler) return $done({});
+    const probing = cfg.diagnostic && cfg.probe.length > 0;
+    if (!handler && !probing) return $done({});
 
     const bodyKey = $response.body != null ? 'body' : 'bodyBytes';
     const bytes = toBytes($response.body != null ? $response.body : $response.bodyBytes);
     if (!bytes || bytes.length === 0) return $done({});
 
     const ctx = { stats: { items: 0, removed: 0, weakRemoved: 0, weakSkipped: 0, sections: 0, kept: {} }, dump: cfg.diagnostic ? [] : null };
-    let fields, changed = false;
-    try {
-      fields = parse(bytes);
-      changed = handler(fields, ctx, cfg);
-    } catch (e) {
+    let fields, scanHits = null, changed = false;
+    try { fields = parse(bytes); } catch (e) { return $done({}); }
+    if (probing && bytes.length < 4000000) { try { scanHits = scanProbe(fields, cfg.probe); } catch (e) { scanHits = null; } }
+
+    if (!handler) {                                   // diagnostics only: an endpoint we do not rewrite
+      report(name, ctx, false, cfg, scanHits, bytes.length);
       return $done({});
     }
-    if (cfg.diagnostic) report(name, ctx, changed, cfg);
+    try { changed = handler(fields, ctx, cfg); } catch (e) { return $done({}); }
+    if (cfg.diagnostic) report(name, ctx, changed, cfg, scanHits, bytes.length);
     if (!changed) return $done({});
 
     const headers = Object.assign({}, $response.headers);
