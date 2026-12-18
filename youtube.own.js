@@ -1,5 +1,5 @@
 /*
- * YouTube ad cleaner for Shadowrocket  -  v0.1.0
+ * YouTube ad cleaner for Shadowrocket  -  v0.1.1
  *
  * What it does: rewrites the protobuf responses of youtubei.googleapis.com on
  * the device. It drops ad entries from feeds, empties the ad fields of player
@@ -19,12 +19,13 @@
  *   aggressive                               : EXPERIMENTAL, off by default. Also drop
  *                                              feed items that carry ad-network URLs
  *                                              anywhere inside (max 8 per response)
- *   diagnostic                               : show a notification with counters
+ *   diagnostic                               : notify with details, only when a response contains
+ *                                              suspicious feed items (ad-network URLs); no content is sent anywhere
  */
 (function () {
   'use strict';
 
-  const VERSION = '0.1.0';
+  const VERSION = '0.1.1';
 
   // ---------------------------------------------------------------- settings
   function parseArgs(raw) {
@@ -286,6 +287,7 @@
         if (cfg.aggressive && ctx.stats.weakRemoved < WEAK_BUDGET) { kill = true; ctx.stats.weakRemoved++; }
         else ctx.stats.weakSkipped++;
       }
+      if (ctx.dump) ctx.dump.push({ data: f.data, kind: c.kind, eml: c.eml, killed: kill });
       if (kill) { kids.splice(i, 1); ctx.stats.removed++; changed = true; }
       else if (c.eml) ctx.stats.kept[c.eml] = (ctx.stats.kept[c.eml] || 0) + 1;
     }
@@ -433,13 +435,72 @@
     return null;
   }
 
+  // ---- diagnostics (only used when diagnostic=true) --------------------------
+  const MARKER_NAMES = [['pagead', PAGEAD], ['googleadservices', AD_MARKERS[1]], ['doubleclick', AD_MARKERS[2]]];
+
+  // A short, printable slice around the match. Everything after "?" is cut off,
+  // so query parameters (ids, tokens) never reach the notification.
+  function context(bytes, needle, name) {
+    let at = 0;
+    for (let i = bytes.indexOf(needle[0]); i !== -1; i = bytes.indexOf(needle[0], i + 1)) {
+      let j = 1; while (j < needle.length && bytes[i + j] === needle[j]) j++;
+      if (j === needle.length) { at = i; break; }
+    }
+    let out = '';
+    for (let i = Math.max(0, at - 40); i < Math.min(bytes.length, at + name.length + 14); i++) {
+      const c = bytes[i];
+      out += c >= 32 && c < 127 ? String.fromCharCode(c) : '.';
+    }
+    const q = out.indexOf('?');
+    return q >= 0 ? out.slice(0, q + 1) : out;
+  }
+
+  // Structure of one feed item: every nested field path, and where ad URLs sit.
+  function describe(data) {
+    const paths = new Set(), hits = [];
+    let nodes = 0;
+    function walk(fields, prefix, depth) {
+      for (const f of fields) {
+        if (++nodes > 900) return;
+        const p = prefix + f.no;
+        paths.add(p + (f.wt === 2 ? 'L' : 'V'));
+        if (f.wt !== 2) continue;
+        let kids = null;
+        if (depth < 9 && f.data.length > 1) { try { kids = parse(f.data); } catch (e) { kids = null; } }
+        const before = hits.length;
+        if (kids && kids.length) walk(kids, p + '>', depth + 1);
+        if (hits.length === before) {
+          const found = MARKER_NAMES.filter(([, bytes]) => has(f.data, bytes));
+          if (found.length) {
+            hits.push({ path: p, len: f.data.length, names: found.map(x => x[0]).join('+'), ctx: context(f.data, found[0][1], found[0][0]) });
+          }
+        }
+      }
+    }
+    try { walk(parse(data), '', 0); } catch (e) { /* ignore */ }
+    return { paths, hits, top: (() => { try { return parse(data).map(f => f.no + ':' + (f.wt === 2 ? f.data.length : 'v')).join(','); } catch (e) { return '?'; } })() };
+  }
+
   function report(name, ctx, changed) {
     try {
       const s = ctx.stats;
-      const kept = Object.keys(s.kept).sort((a, b) => s.kept[b] - s.kept[a]).slice(0, 6)
-        .map(k => k.replace(/\.eml$/, '') + 'x' + s.kept[k]).join(', ');
-      const body = 'items ' + s.items + ', removed ' + s.removed + ' (broad ' + s.weakRemoved +
-        ', sections ' + s.sections + '), broad skipped ' + s.weakSkipped + (kept ? '; kept: ' + kept : '');
+      if (!s.items || !(s.removed + s.weakSkipped + s.sections)) return;   // nothing suspicious: stay quiet
+      const infos = (ctx.dump || []).slice(0, 40).map(d => Object.assign({ d }, describe(d.data)));
+      const baseline = new Set();
+      for (const x of infos) if (x.d.kind === 'none') for (const p of x.paths) baseline.add(p);
+      const lines = ['v' + VERSION + ' ' + name + ': items ' + s.items + ', removed ' + s.removed +
+        ' (broad ' + s.weakRemoved + ', sections ' + s.sections + '), broad skipped ' + s.weakSkipped +
+        ', normal ' + infos.filter(x => x.d.kind === 'none').length];
+      let shown = 0;
+      for (const x of infos) {
+        if (x.d.kind === 'none' || shown >= 4) continue;
+        shown++;
+        const only = [...x.paths].filter(p => !baseline.has(p)).slice(0, 14).join(' ');
+        const hits = x.hits.slice(0, 3).map(h => h.names + '@' + h.path + ' L' + h.len + " '" + h.ctx + "'").join(' | ');
+        lines.push('#' + shown + ' ' + x.d.kind + (x.d.killed ? ' REMOVED' : ' kept') + ' L' + x.d.data.length +
+          ' eml=' + (x.d.eml || '-') + '\n top: ' + x.top + '\n hits: ' + (hits || '-') + '\n only-here: ' + (only || '-'));
+      }
+      const body = lines.join('\n').slice(0, 2400);
       if (typeof $notification !== 'undefined') $notification.post('YT adblock ' + VERSION, name + (changed ? ' (modified)' : ''), body);
     } catch (e) { /* diagnostics must never break playback */ }
   }
@@ -454,7 +515,7 @@
     const bytes = toBytes($response.body != null ? $response.body : $response.bodyBytes);
     if (!bytes || bytes.length === 0) return $done({});
 
-    const ctx = { stats: { items: 0, removed: 0, weakRemoved: 0, weakSkipped: 0, sections: 0, kept: {} } };
+    const ctx = { stats: { items: 0, removed: 0, weakRemoved: 0, weakSkipped: 0, sections: 0, kept: {} }, dump: cfg.diagnostic ? [] : null };
     let fields, changed = false;
     try {
       fields = parse(bytes);
