@@ -1,5 +1,5 @@
 /*
- * YouTube ad cleaner for Shadowrocket  -  v0.1.4
+ * YouTube ad cleaner for Shadowrocket  -  v0.1.5
  *
  * What it does: rewrites the protobuf responses of youtubei.googleapis.com on
  * the device. It drops ad entries from feeds, empties the ad fields of player
@@ -29,7 +29,7 @@
 (function () {
   'use strict';
 
-  const VERSION = '0.1.4';
+  const VERSION = '0.1.5';
 
   // ---------------------------------------------------------------- settings
   function utf8(str) {
@@ -320,14 +320,14 @@
     for (let i = kids.length - 1; i >= 0; i--) {
       const f = kids[i];
       if (f.no !== itemNo || f.wt !== 2) continue;
-      ctx.stats.items++;
+      if (!ctx.deep) ctx.stats.items++;
       const c = classify(f.data, cfg);
       let kill = c.kind === 'strong';
-      if (c.kind === 'weak') {
+      if (c.kind === 'weak' && !ctx.deep) {
         if (cfg.aggressive && ctx.stats.weakRemoved < WEAK_BUDGET) { kill = true; ctx.stats.weakRemoved++; }
         else ctx.stats.weakSkipped++;
       }
-      if (ctx.dump) ctx.dump.push({ data: f.data, kind: c.kind, eml: c.eml, killed: kill });
+      if (ctx.dump && (!ctx.deep || kill)) ctx.dump.push({ data: f.data, kind: c.kind, eml: c.eml, killed: kill });
       if (kill) { kids.splice(i, 1); ctx.stats.removed++; changed = true; }
       else if (c.eml) ctx.stats.kept[c.eml] = (ctx.stats.kept[c.eml] || 0) + 1;
     }
@@ -364,6 +364,30 @@
         editChild(tab, T.tabRenderer, tr =>
           editChild(tr, 4, content => cleanContent(content, ctx, cfg))))) || changed;
     return changed;
+  }
+
+  // YouTube wraps the same item lists in different, changing containers (seen on a real device:
+  // 49399797 > 32 > 1 > 6 > 1 > 50195462). Instead of listing every wrapper, look for item
+  // sections (50195462) at any depth, but only inside branches that mention "pagead" at all,
+  // and only remove items with a STRONG ad signal.
+  function cleanDeep(fields, ctx, cfg) {
+    ctx.deep = true;
+    let nodes = 0;
+    function walk(list, depth) {
+      let changed = false;
+      for (const f of list) {
+        if (++nodes > 20000) return changed;
+        if (f.wt !== 2 || f.no === T.element || f.data.length < PAGEAD.length || !has(f.data, PAGEAD)) continue;
+        const kids = child(f);
+        if (!kids) continue;
+        let c = false;
+        if (f.no === T.itemSection) c = cleanItems(kids, ctx, cfg);
+        else if (depth < 14) c = walk(kids, depth + 1);
+        if (c) { f.data = encode(kids); changed = true; }
+      }
+      return changed;
+    }
+    try { return walk(fields, 0); } finally { ctx.deep = false; }
   }
 
   // The list shown under the mini player / on the watch screen. Seen on a real device:
@@ -448,12 +472,14 @@
     browse(fl, ctx, cfg) {
       let c = editChild(fl, 9, k => cleanContent(k, ctx, cfg));
       c = editChild(fl, 10, k => cleanContent(k, ctx, cfg)) || c;
+      c = cleanDeep(fl, ctx, cfg) || c;
       return c;
     },
     next(fl, ctx, cfg) {
       let c = editChild(fl, 7, k => editChild(k, T.nextResult, n => editChild(n, 1, content => cleanContent(content, ctx, cfg))));
       c = editChild(fl, 8, k => cleanContent(k, ctx, cfg)) || c;
       c = cleanMiniFeed(fl, ctx, cfg) || c;
+      c = cleanDeep(fl, ctx, cfg) || c;
       return c;
     },
     search(fl, ctx, cfg) {
@@ -463,6 +489,7 @@
         x = editChild(cmd, T.sectionList, k => cleanSectionList(k, ctx, cfg)) || x;
         return x;
       }) || c;
+      c = cleanDeep(fl, ctx, cfg) || c;
       return c;
     },
     player: cleanPlayer,
