@@ -39,7 +39,7 @@
 **1. Добавьте модуль.** Shadowrocket → **Настройки** → **Модуль** → «+» и вставьте ссылку:
 
 ```
-https://raw.githubusercontent.com/AT0KI/yt-adblock-own/main/youtube-adblock-own.module
+https://raw.githubusercontent.com/AT0KI/yt-adblock-own/d9bd550922f2aeb103df60055ad588a9dc6b7618/youtube-adblock-own.module
 ```
 
 Включите переключатель у модуля и **отключите все остальные YouTube-модули**: два сразу конфликтуют.
