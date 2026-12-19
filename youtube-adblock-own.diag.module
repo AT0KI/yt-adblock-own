@@ -1,0 +1,25 @@
+#!name=YouTube Adblock (own) — диагностика
+#!desc=ТОЛЬКО для поиска проблем: присылает уведомления с подробностями о рекламных элементах. Для обычной работы не используйте и не включайте вместе с основным модулем.
+#!version=1.0.0-diag
+#!author=AT0KI
+# Replaces the main module while you troubleshoot. See diagnostics/README in the repository README.
+# Options: diagnostic=true|false, probe=text1|text2 (searches every youtubei response for the text),
+#          aggressive=true|false (experimental, not recommended), plus the options of the main module.
+# Pinning: replace "main" in script-path with the full commit hash.
+
+[Rule]
+AND,((DOMAIN-SUFFIX,googlevideo.com), (PROTOCOL,UDP)),REJECT
+AND,((DOMAIN,youtubei.googleapis.com), (PROTOCOL,UDP)),REJECT
+
+[URL Rewrite]
+(^https?:\/\/[\w-]+\.googlevideo\.com\/(?!dclk_video_ads|initplayback(?:[/?]|$)).+?)&ctier=L(&.+?),ctier,(.+) $1$2$3 302
+^https?:\/\/[\w-]+\.googlevideo\.com\/(?!(dclk_video_ads|videoplayback\?)).+&oad _ reject-200
+^https?:\/\/(www|s)\.youtube\.com\/api\/stats\/ads _ reject-200
+^https?:\/\/(www|s)\.youtube\.com\/(pagead|ptracking) _ reject-200
+^https?:\/\/s\.youtube\.com\/api\/stats\/qoe\?adcontext _ reject-200
+
+[Script]
+youtube.own.diag = type=http-response,pattern=^https:\/\/youtubei\.googleapis\.com\/youtubei\/v1\/,requires-body=1,max-size=-1,binary-body-mode=1,engine=jsc,timeout=60,argument=aggressive=false&diagnostic=true&probe=Реклама,script-path=https://raw.githubusercontent.com/AT0KI/yt-adblock-own/main/diagnostics/youtube.own.diag.js
+
+[MITM]
+hostname = %APPEND% -redirector*.googlevideo.com,*.googlevideo.com,www.youtube.com,s.youtube.com,youtubei.googleapis.com
