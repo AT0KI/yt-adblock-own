@@ -11,3 +11,4 @@
 * The `[Rule]`, `[URL Rewrite]` and `[MITM]` blocks of the `.module` file follow the
   same blocking rules those projects use. They are configuration, not code.
 * Use of this software may break YouTube's terms of service. Use at your own risk.
+* The diagnostic build in `diagnostics/` contains the same rules plus troubleshooting output; the same credits apply.

@@ -1,10 +1,10 @@
 /*
- * YouTube ad cleaner for Shadowrocket  -  v0.1.5
+ * YouTube ad cleaner for Shadowrocket  -  v1.0.0
  *
  * What it does: rewrites the protobuf responses of youtubei.googleapis.com on
- * the device. It drops ad entries from feeds, empties the ad fields of player
- * responses, removes Shorts ads and a few menu entries, and switches on the
- * background / picture-in-picture flags.
+ * the device. It drops ad entries from feeds and from the list under the mini
+ * player, empties the ad fields of player responses, removes Shorts ads and a few
+ * menu entries, and switches on the background / picture-in-picture flags.
  *
  * What it does NOT do: it makes no network requests, uses no eval, stores
  * nothing, and on any error returns the response unchanged ($done({})).
@@ -13,59 +13,32 @@
  * facts about YouTube's wire format, taken from the public reverse-engineering
  * work of others (see NOTICE.md).
  *
- * Arguments (module "argument=" string, e.g. "aggressive=false&diagnostic=true"):
- *   blockUpload, blockImmersive, blockShorts : hide menu entries
- *   background                               : enable background / PiP flags
- *   aggressive                               : EXPERIMENTAL, off by default. Also drop feed
- *                                              items that mention "pagead" anywhere inside
- *                                              (max 8 per response)
- *   diagnostic                               : notify with details, only when a response contains
- *                                              suspicious feed items; nothing leaves the device
- *   probe=text1|text2                        : diagnostic helper (needs diagnostic=true). Searches the
- *                                              WHOLE response of every youtubei request for this text
- *                                              (UTF-8, ASCII case-insensitive) and reports where it sits,
- *                                              e.g. probe=Реклама|rozetka. Never changes a response.
+ * Options (module "argument=" string, e.g. "background=true&blockShorts=false"):
+ *   background      enable background playback and picture-in-picture   (default true)
+ *   blockUpload     hide the "Create" entry in the side menu             (default true)
+ *   blockImmersive  hide the Immersive / Clip entry in the side menu     (default true)
+ *   blockShorts     hide the Shorts entry in the side menu               (default false)
+ *
+ * A build with troubleshooting output lives in diagnostics/youtube.own.diag.js.
  */
 (function () {
   'use strict';
 
-  const VERSION = '0.1.5';
-
   // ---------------------------------------------------------------- settings
-  function utf8(str) {
-    try {
-      const e = encodeURIComponent(str), out = [];
-      for (let i = 0; i < e.length; i++) {
-        if (e[i] === '%') { out.push(parseInt(e.substr(i + 1, 2), 16)); i += 2; } else out.push(e.charCodeAt(i));
-      }
-      return Uint8Array.from(out);
-    } catch (err) { return new Uint8Array(0); }
-  }
-
   function parseArgs(raw) {
-    const cfg = {
-      blockUpload: true, blockImmersive: true, blockShorts: false,
-      background: true, aggressive: false, diagnostic: false,
-    };
+    const cfg = { blockUpload: true, blockImmersive: true, blockShorts: false, background: true };
     const put = (k, v) => {
       if (Object.prototype.hasOwnProperty.call(cfg, k) && (v === true || v === false || v === 'true' || v === 'false')) {
         cfg[k] = v === true || v === 'true';
       }
     };
-    cfg.probe = [];
-    const setProbe = v => {
-      cfg.probe = String(v).split('|').map(x => x.trim()).filter(Boolean).slice(0, 3)
-        .map(x => { const b = utf8(x.slice(0, 40)); return { text: x.slice(0, 40), bytes: b, lower: b.map(c => (c >= 65 && c <= 90 ? c + 32 : c)) }; });
-    };
     if (typeof raw === 'string') {
       for (const part of raw.split('&')) {
         const i = part.indexOf('=');
-        if (i <= 0) continue;
-        const k = part.slice(0, i).trim(), v = part.slice(i + 1).trim();
-        if (k === 'probe') setProbe(v); else put(k, v);
+        if (i > 0) put(part.slice(0, i).trim(), part.slice(i + 1).trim());
       }
     } else if (raw && typeof raw === 'object') {
-      for (const k of Object.keys(raw)) { if (k === 'probe') setProbe(raw[k]); else put(k, raw[k]); }
+      for (const k of Object.keys(raw)) put(k, raw[k]);
     }
     // layout names that are always ads (checked on feed items)
     cfg.emlBlock = new Set(['inline_injection_entrypoint_layout.eml']);
@@ -229,9 +202,6 @@
   // pointers) appear in normal items, so they must not count as proof.
   const MIN_AD_PAYLOAD = 1000;
   const bigPagead = bytes => bytes.length >= MIN_AD_PAYLOAD && has(bytes, PAGEAD);
-  // Only "pagead" counts for classification. "doubleclick" and "googleadservices" are present in
-  // ordinary feed items too (seen on a real device), so they are reported but never acted on.
-  const AD_MARKERS = ['pagead'].map(enc);
 
   function has(bytes, needle) {
     const n = needle.length, last = bytes.length - n, first = needle[0];
@@ -242,23 +212,6 @@
     }
     return false;
   }
-  const hasAnyMarker = bytes => AD_MARKERS.some(m => has(bytes, m));
-
-  // ASCII case-insensitive search; `lower` must already be lower-cased.
-  function indexOfCI(bytes, lower) {
-    const n = lower.length, last = bytes.length - n;
-    if (!n) return -1;
-    outer: for (let i = 0; i <= last; i++) {
-      for (let j = 0; j < n; j++) {
-        let b = bytes[i + j];
-        if (b >= 65 && b <= 90) b += 32;
-        if (b !== lower[j]) continue outer;
-      }
-      return i;
-    }
-    return -1;
-  }
-  const hasProbe = (bytes, probes) => probes.some(pr => pr.lower.length > 0 && indexOfCI(bytes, pr.lower) >= 0);
 
   function ascii(bytes, max) {
     let s = '';
@@ -271,7 +224,7 @@
   const T = {
     // Content / feed containers
     sectionList: 49399797, singleColumn: 58173949, tabRenderer: 58174010,
-    itemSection: 50195462, shelf: 51845067, musicDesc: 221496734, reelShelf: 51431404,
+    itemSection: 50195462, shelf: 51845067, reelShelf: 51431404,
     nextResult: 51779735,
     // one feed item and the places an ad can hide inside it
     element: 153515154, videoRendererContent: 172660663, videoContext: 168777401,
@@ -283,86 +236,61 @@
     // player response: background and picture-in-picture
     backgroundRender: 64657230, pipRender: 151635310,
   };
-  const KNOWN_SECTION = new Set([T.itemSection, T.shelf, T.musicDesc]);
 
   // ----------------------------------------------------------- feed cleaning
-  // kind: 'strong' = proven ad signal, 'weak' = ad-network URL somewhere inside.
-  function classify(data, cfg) {
+  // True when a feed item is an ad. Three independent signals, all seen on real devices:
+  function isAd(data, cfg) {
     let fl;
-    try { fl = parse(data); } catch (e) { return { kind: 'none', eml: '' }; }
+    try { fl = parse(data); } catch (e) { return false; }
 
-    // 1) ad payload travels in a sibling field next to the video renderer
-    if (fl.some(f => f.wt === 2 && f.no !== T.element && bigPagead(f.data))) return { kind: 'strong', eml: '' };
+    // 1) a big ad payload travels in a sibling field next to the video renderer
+    if (fl.some(f => f.wt === 2 && f.no !== T.element && bigPagead(f.data))) return true;
 
-    // 2) ad payload inside unknown fields of the video content
+    // 2) a big ad payload sits inside unknown fields of the video content
     for (const vc of dig(fl, [T.element, T.videoRendererContent, 1, T.videoContext, 5])) {
-      if (vc.some(f => f.wt === 2 && f.no !== T.lyrics && bigPagead(f.data))) return { kind: 'strong', eml: '' };
+      if (vc.some(f => f.wt === 2 && f.no !== T.lyrics && bigPagead(f.data))) return true;
     }
 
-    // 3) layout name
-    let eml = '';
+    // 3) the layout name is a known ad layout
     for (const lr of dig(fl, [T.element, T.videoRendererContent, 2, T.layoutRender])) {
       const e = lr.find(f => f.no === 1 && f.wt === 2);
-      if (e) { eml = ascii(e.data).split('|')[0]; break; }
+      if (e) return cfg.emlBlock.has(ascii(e.data).split('|')[0]);
     }
-    if (cfg.emlBlock.has(eml)) return { kind: 'strong', eml };
-
-    // 4) broad: ad-network URL anywhere in the item (only acted on when aggressive)
-    if (hasAnyMarker(data)) return { kind: 'weak', eml };
-    return { kind: 'none', eml };
+    return false;
   }
 
-  const WEAK_BUDGET = 8; // most weak removals per response, a brake against false hits
-
-  function cleanItems(kids, ctx, cfg, no) {
-    const itemNo = no || 1;               // entries of a feed list are repeated field 1, or 2 in the mini feed
+  // Entries of a feed list are repeated field 1 (field 2 in the mini feed).
+  function cleanItems(kids, cfg, no) {
+    const itemNo = no || 1;
     let changed = false;
     for (let i = kids.length - 1; i >= 0; i--) {
       const f = kids[i];
       if (f.no !== itemNo || f.wt !== 2) continue;
-      if (!ctx.deep) ctx.stats.items++;
-      const c = classify(f.data, cfg);
-      let kill = c.kind === 'strong';
-      if (c.kind === 'weak' && !ctx.deep) {
-        if (cfg.aggressive && ctx.stats.weakRemoved < WEAK_BUDGET) { kill = true; ctx.stats.weakRemoved++; }
-        else ctx.stats.weakSkipped++;
-      }
-      if (ctx.dump && (!ctx.deep || kill)) ctx.dump.push({ data: f.data, kind: c.kind, eml: c.eml, killed: kill });
-      if (kill) { kids.splice(i, 1); ctx.stats.removed++; changed = true; }
-      else if (c.eml) ctx.stats.kept[c.eml] = (ctx.stats.kept[c.eml] || 0) + 1;
+      if (isAd(f.data, cfg)) { kids.splice(i, 1); changed = true; }
     }
     return changed;
   }
 
-  function cleanSectionList(kids, ctx, cfg) {
+  function cleanSectionList(kids, cfg) {
     let changed = false;
-    for (let i = kids.length - 1; i >= 0; i--) {
-      const f = kids[i];
+    for (const f of kids) {
       if (f.no !== 1 || f.wt !== 2) continue;
       const entry = child(f);
       if (!entry) continue;
-
-      // A whole section of a kind we do not know, with ad-network URLs inside.
-      if (cfg.aggressive && ctx.stats.weakRemoved < WEAK_BUDGET &&
-          entry.length > 0 && !entry.some(e => KNOWN_SECTION.has(e.no)) && hasAnyMarker(f.data)) {
-        kids.splice(i, 1); ctx.stats.sections++; ctx.stats.weakRemoved++; changed = true;
-        continue;
-      }
-
-      let c = editChild(entry, T.itemSection, k => cleanItems(k, ctx, cfg));
+      let c = editChild(entry, T.itemSection, k => cleanItems(k, cfg));
       c = editChild(entry, T.shelf, shelf =>
-        editChild(shelf, 5, rich => editChild(rich, T.reelShelf, k => cleanItems(k, ctx, cfg)))) || c;
+        editChild(shelf, 5, rich => editChild(rich, T.reelShelf, k => cleanItems(k, cfg)))) || c;
       if (c) { f.data = encode(entry); changed = true; }
     }
     return changed;
   }
 
-  function cleanContent(kids, ctx, cfg) {
-    let changed = editChild(kids, T.sectionList, k => cleanSectionList(k, ctx, cfg));
+  function cleanContent(kids, cfg) {
+    let changed = editChild(kids, T.sectionList, k => cleanSectionList(k, cfg));
     changed = editChild(kids, T.singleColumn, cols =>
       editChild(cols, 1, tab =>
         editChild(tab, T.tabRenderer, tr =>
-          editChild(tr, 4, content => cleanContent(content, ctx, cfg))))) || changed;
+          editChild(tr, 4, content => cleanContent(content, cfg))))) || changed;
     return changed;
   }
 
@@ -370,8 +298,7 @@
   // 49399797 > 32 > 1 > 6 > 1 > 50195462). Instead of listing every wrapper, look for item
   // sections (50195462) at any depth, but only inside branches that mention "pagead" at all,
   // and only remove items with a STRONG ad signal.
-  function cleanDeep(fields, ctx, cfg) {
-    ctx.deep = true;
+  function cleanDeep(fields, cfg) {
     let nodes = 0;
     function walk(list, depth) {
       let changed = false;
@@ -381,26 +308,26 @@
         const kids = child(f);
         if (!kids) continue;
         let c = false;
-        if (f.no === T.itemSection) c = cleanItems(kids, ctx, cfg);
+        if (f.no === T.itemSection) c = cleanItems(kids, cfg);
         else if (depth < 14) c = walk(kids, depth + 1);
         if (c) { f.data = encode(kids); changed = true; }
       }
       return changed;
     }
-    try { return walk(fields, 0); } finally { ctx.deep = false; }
+    return walk(fields, 0);
   }
 
   // The list shown under the mini player / on the watch screen. Seen on a real device:
   // next > 14 > 78882851 > 3 > 29209665 > repeated field 2, each entry an element item like in the feed.
-  function cleanMiniFeed(fl, ctx, cfg) {
+  function cleanMiniFeed(fl, cfg) {
     return editChild(fl, 14, a =>
       editChild(a, 78882851, b =>
         editChild(b, 3, c =>
-          editChild(c, 29209665, d => cleanItems(d, ctx, cfg, 2)))));
+          editChild(c, 29209665, d => cleanItems(d, cfg, 2)))));
   }
 
   // ------------------------------------------------------- player responses
-  function cleanPlayer(fl, ctx, cfg) {
+  function cleanPlayer(fl, cfg) {
     let changed = removeWhere(fl, f => f.no === 7 || f.no === 68) > 0;       // adPlacements, adSlots
     changed = editChild(fl, 9, k => removeWhere(k, f => f.no === 18) > 0) || changed; // ad conversion tracking
     if (cfg.background) {
@@ -444,7 +371,7 @@
     return '';
   }
 
-  function cleanGuide(fl, ctx, cfg) {
+  function cleanGuide(fl, cfg) {
     const ids = new Set(['SPunlimited']); // the Premium upsell entry
     if (cfg.blockUpload) ids.add('FEuploads');
     if (cfg.blockImmersive) ids.add('FEmusic_immersive');
@@ -469,173 +396,40 @@
   }
 
   const handlers = {
-    browse(fl, ctx, cfg) {
-      let c = editChild(fl, 9, k => cleanContent(k, ctx, cfg));
-      c = editChild(fl, 10, k => cleanContent(k, ctx, cfg)) || c;
-      c = cleanDeep(fl, ctx, cfg) || c;
+    browse(fl, cfg) {
+      let c = editChild(fl, 9, k => cleanContent(k, cfg));
+      c = editChild(fl, 10, k => cleanContent(k, cfg)) || c;
+      c = cleanDeep(fl, cfg) || c;
       return c;
     },
-    next(fl, ctx, cfg) {
-      let c = editChild(fl, 7, k => editChild(k, T.nextResult, n => editChild(n, 1, content => cleanContent(content, ctx, cfg))));
-      c = editChild(fl, 8, k => cleanContent(k, ctx, cfg)) || c;
-      c = cleanMiniFeed(fl, ctx, cfg) || c;
-      c = cleanDeep(fl, ctx, cfg) || c;
+    next(fl, cfg) {
+      let c = editChild(fl, 7, k => editChild(k, T.nextResult, n => editChild(n, 1, content => cleanContent(content, cfg))));
+      c = editChild(fl, 8, k => cleanContent(k, cfg)) || c;
+      c = cleanMiniFeed(fl, cfg) || c;
+      c = cleanDeep(fl, cfg) || c;
       return c;
     },
-    search(fl, ctx, cfg) {
-      let c = editChild(fl, 4, k => cleanContent(k, ctx, cfg));
+    search(fl, cfg) {
+      let c = editChild(fl, 4, k => cleanContent(k, cfg));
       c = editChild(fl, 7, cmd => {
-        let x = editChild(cmd, T.itemSection, k => cleanItems(k, ctx, cfg));
-        x = editChild(cmd, T.sectionList, k => cleanSectionList(k, ctx, cfg)) || x;
+        let x = editChild(cmd, T.itemSection, k => cleanItems(k, cfg));
+        x = editChild(cmd, T.sectionList, k => cleanSectionList(k, cfg)) || x;
         return x;
       }) || c;
-      c = cleanDeep(fl, ctx, cfg) || c;
+      c = cleanDeep(fl, cfg) || c;
       return c;
     },
     player: cleanPlayer,
-    get_watch(fl, ctx, cfg) {
+    get_watch(fl, cfg) {
       return editChild(fl, 1, content => {
-        let c = editChild(content, 2, p => cleanPlayer(p, ctx, cfg));
-        c = editChild(content, 3, n => handlers.next(n, ctx, cfg)) || c;
+        let c = editChild(content, 2, p => cleanPlayer(p, cfg));
+        c = editChild(content, 3, n => handlers.next(n, cfg)) || c;
         return c;
       });
     },
     reel_watch_sequence: cleanReel,
     guide: cleanGuide,
   };
-
-  // ---- diagnostics (only used when diagnostic=true) --------------------------
-  const MARKER_NAMES = [['pagead', PAGEAD], ['googleadservices', enc('googleadservices')], ['doubleclick', enc('doubleclick')]];
-
-  // A short, printable slice around the match. Everything after "?" is cut off,
-  // so query parameters (ids, tokens) never reach the notification.
-  function context(bytes, needle, name) {
-    let at = 0;
-    for (let i = bytes.indexOf(needle[0]); i !== -1; i = bytes.indexOf(needle[0], i + 1)) {
-      let j = 1; while (j < needle.length && bytes[i + j] === needle[j]) j++;
-      if (j === needle.length) { at = i; break; }
-    }
-    let out = '';
-    for (let i = Math.max(0, at - 40); i < Math.min(bytes.length, at + name.length + 14); i++) {
-      const c = bytes[i];
-      out += c >= 32 && c < 127 ? String.fromCharCode(c) : '.';
-    }
-    const q = out.indexOf('?');
-    return q >= 0 ? out.slice(0, q + 1) : out;
-  }
-
-  // Structure of one feed item: every nested field path, where ad-network URLs sit and
-  // where the probe texts sit.
-  function describe(data, probes) {
-    const paths = new Set(), hits = [], probeHits = [];
-    let nodes = 0;
-    function walk(fields, prefix, depth) {
-      for (const f of fields) {
-        if (++nodes > 6000) return;
-        const p = prefix + f.no;
-        paths.add(p + (f.wt === 2 ? 'L' : 'V'));
-        if (f.wt !== 2) continue;
-        let kids = null;
-        if (depth < 11 && f.data.length > 1) { try { kids = parse(f.data); } catch (e) { kids = null; } }
-        const beforeH = hits.length, beforeP = probeHits.length;
-        if (kids && kids.length) walk(kids, p + '>', depth + 1);
-        if (hits.length === beforeH) {
-          const found = MARKER_NAMES.filter(([, bytes]) => has(f.data, bytes));
-          if (found.length) {
-            hits.push({ path: p, len: f.data.length, names: found.map(x => x[0]).join('+'), ctx: context(f.data, found[0][1], found[0][0]) });
-          }
-        }
-        if (probeHits.length === beforeP) {
-          for (const pr of probes) {
-            if (pr.lower.length && indexOfCI(f.data, pr.lower) >= 0) probeHits.push({ path: p, len: f.data.length, text: pr.text });
-          }
-        }
-      }
-    }
-    let top = '?';
-    try {
-      const fl = parse(data);
-      top = fl.map(f => f.no + ':' + (f.wt === 2 ? f.data.length : 'v')).join(',');
-      walk(fl, '', 0);
-    } catch (e) { /* ignore */ }
-    return { paths, hits, probeHits, top };
-  }
-
-  // Search the whole response for the probe texts. Only subtrees that contain a probe are
-  // opened, so this stays cheap even on big responses.
-  function scanProbe(fields, probes) {
-    const hits = [];
-    let nodes = 0;
-    function walk(list, prefix, depth) {
-      for (const f of list) {
-        if (hits.length >= 14 || ++nodes > 30000) return;
-        if (f.wt !== 2) continue;
-        const matching = probes.filter(pr => pr.lower.length > 0 && indexOfCI(f.data, pr.lower) >= 0);
-        if (!matching.length) continue;
-        const p = prefix + f.no;
-        let kids = null;
-        if (depth < 16 && f.data.length > 1) { try { kids = parse(f.data); } catch (e) { kids = null; } }
-        if (kids && kids.length) {
-          const before = hits.length;
-          walk(kids, p + '>', depth + 1);
-          if (hits.length === before) for (const pr of matching) hits.push({ path: p, len: f.data.length, text: pr.text });
-        } else {
-          for (const pr of matching) hits.push({ path: p, len: f.data.length, text: pr.text });
-        }
-      }
-    }
-    walk(fields, '', 0);
-    return hits;
-  }
-
-  function report(name, ctx, changed, cfg, scanHits, size) {
-    try {
-      const s = ctx.stats, probes = cfg.probe;
-      const dump = (ctx.dump || []).slice().reverse();                    // natural feed order
-      const flaggedDump = dump.filter(d => (probes.length ? hasProbe(d.data, probes) : d.kind !== 'none'));
-      const suspicious = s.removed + s.weakSkipped + s.sections;
-      const lines = [];
-
-      if (scanHits && scanHits.length) {
-        lines.push('v' + VERSION + ' ' + name + ' (' + Math.round(size / 1024) + ' KB), probe hits anywhere in the response:');
-        for (const h of scanHits) lines.push(' ' + h.text + ' @' + h.path + ' L' + h.len);
-      }
-
-      if (s.items && (probes.length ? flaggedDump.length : suspicious)) {
-        const baselineDump = dump.filter(d => flaggedDump.indexOf(d) < 0).slice(0, 8);
-        const infos = flaggedDump.slice(0, 6).concat(baselineDump).map(d => Object.assign({ d }, describe(d.data, probes)));
-        const group = infos.slice(0, Math.min(6, flaggedDump.length));
-        const rest = infos.slice(group.length);
-        const baseline = new Set();
-        for (const x of rest) for (const p of x.paths) baseline.add(p);
-        const count = new Map();
-        for (const x of infos) for (const p of x.paths) count.set(p, (count.get(p) || 0) + 1);
-        const distinct = x => [...x.paths]
-          .filter(p => (rest.length ? !baseline.has(p) : count.get(p) < infos.length))
-          .sort((a, b) => a.length - b.length);
-        lines.push('v' + VERSION + ' ' + name + ': items ' + s.items + ', removed ' + s.removed +
-          ' (broad ' + s.weakRemoved + ', sections ' + s.sections + '), broad skipped ' + s.weakSkipped +
-          '; compared ' + infos.length + ' (' + group.length + ' flagged, ' + rest.length + ' others)' +
-          (probes.length ? '; probe ' + probes.map(x => x.text).join('|') : ''));
-        let shown = 0;
-        for (const x of group) {
-          if (shown >= 5) break;
-          shown++;
-          const only = distinct(x);
-          const pr = x.probeHits.slice(0, 4).map(h => h.text + '@' + h.path + ' L' + h.len).join(' | ');
-          const hits = x.hits.slice(0, 2).map(h => h.names + '@' + h.path + ' L' + h.len + " '" + h.ctx + "'").join(' | ');
-          lines.push('#' + shown + ' ' + x.d.kind + (x.d.killed ? ' REMOVED' : ' kept') + ' L' + x.d.data.length +
-            ' eml=' + (x.d.eml || '-') + '\n top: ' + x.top +
-            (probes.length ? '\n probe: ' + (pr || '-') : '') +
-            '\n hits: ' + (hits || '-') +
-            '\n only-here(' + only.length + '): ' + (only.slice(0, 32).join(' ') || '-'));
-        }
-      }
-      if (!lines.length) return;                                          // nothing to tell: stay quiet
-      const body = lines.join('\n').slice(0, 3800);
-      if (typeof $notification !== 'undefined') $notification.post('YT adblock ' + VERSION, name + (changed ? ' (modified)' : ''), body);
-    } catch (e) { /* diagnostics must never break playback */ }
-  }
 
   // ------------------------------------------------------------------- main
   function toBytes(x) {
@@ -649,24 +443,19 @@
     const cfg = parseArgs(typeof $argument !== 'undefined' ? $argument : '');
     const name = String($request.url).split('?')[0].split('/').pop();
     const handler = handlers[name];
-    const probing = cfg.diagnostic && cfg.probe.length > 0;
-    if (!handler && !probing) return $done({});
+    if (!handler) return $done({});
 
     const bodyKey = $response.body != null ? 'body' : 'bodyBytes';
     const bytes = toBytes($response.body != null ? $response.body : $response.bodyBytes);
     if (!bytes || bytes.length === 0) return $done({});
 
-    const ctx = { stats: { items: 0, removed: 0, weakRemoved: 0, weakSkipped: 0, sections: 0, kept: {} }, dump: cfg.diagnostic ? [] : null };
-    let fields, scanHits = null, changed = false;
-    try { fields = parse(bytes); } catch (e) { return $done({}); }
-    if (probing && bytes.length < 4000000) { try { scanHits = scanProbe(fields, cfg.probe); } catch (e) { scanHits = null; } }
-
-    if (!handler) {                                   // diagnostics only: an endpoint we do not rewrite
-      report(name, ctx, false, cfg, scanHits, bytes.length);
+    let fields, changed;
+    try {
+      fields = parse(bytes);
+      changed = handler(fields, cfg);
+    } catch (e) {
       return $done({});
     }
-    try { changed = handler(fields, ctx, cfg); } catch (e) { return $done({}); }
-    if (cfg.diagnostic) report(name, ctx, changed, cfg, scanHits, bytes.length);
     if (!changed) return $done({});
 
     const headers = Object.assign({}, $response.headers);
