@@ -21,7 +21,7 @@ AND,((DOMAIN,youtubei.googleapis.com), (PROTOCOL,UDP)),REJECT
 ^https?:\/\/s\.youtube\.com\/api\/stats\/qoe\?adcontext _ reject-200
 
 [Script]
-youtube.own.response = type=http-response,pattern=^https:\/\/youtubei\.googleapis\.com\/youtubei\/v1\/(browse|next|player|search|reel\/reel_watch_sequence|guide|get_watch)(?:[/?#]|$),requires-body=1,max-size=-1,binary-body-mode=1,engine=jsc,timeout=60,argument=background=true&blockUpload=true&blockImmersive=true&blockShorts=false,script-path=https://raw.githubusercontent.com/AT0KI/yt-adblock-own/main/youtube.own.js
+youtube.own.response = type=http-response,pattern=^https:\/\/youtubei\.googleapis\.com\/youtubei\/v1\/(browse|next|player|search|reel\/reel_watch_sequence|guide|get_watch)(?:[/?#]|$),requires-body=1,max-size=-1,binary-body-mode=1,engine=jsc,timeout=60,argument=background=true&blockUpload=true&blockImmersive=true&blockShorts=false,script-path=https://raw.githubusercontent.com/AT0KI/yt-adblock-own/d9bd550922f2aeb103df60055ad588a9dc6b7618/youtube.own.js
 
 [MITM]
 hostname = %APPEND% -redirector*.googlevideo.com,*.googlevideo.com,www.youtube.com,s.youtube.com,youtubei.googleapis.com
